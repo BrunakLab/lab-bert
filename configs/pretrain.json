@@ -1,0 +1,6 @@
+{
+  "patience": 3,
+  "save-dir": "outputs/pretrain",
+  "learning-rate": 1e-4,
+  "max-steps": 1000000
+}

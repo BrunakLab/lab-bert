@@ -1,0 +1,1095 @@
+import glob
+from os import path
+
+
+container: "lab-bert.latest.sif"
+
+
+configfile: "workflow/configs/defaults.json"
+
+
+####### AGE PERFORMANCE ########
+
+
+rule all_age_performance:
+    input:
+        "results/performance/age_stratified_performance_comparison.csv",
+
+
+rule age_stratified_confidence_invertal:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        expand(
+            "outputs/embedding/combined_continuous-ehr-continuous-pretrain-100-none-no_pool/age_predictions/test_predictions_age{label}.parquet",
+            label=[
+                "0-30",
+                "30-40",
+                "40-50",
+                "50-60",
+                "60-70",
+                "70-80",
+                "80-90",
+                "90-100",
+            ],
+        )
+        + [
+            "outputs/embedding/combined_continuous-ehr-continuous-pretrain-100-none-no_pool/test_predictions_age_split.parquet"
+        ],
+    output:
+        "results/performance/age_stratified_performance_comparison.csv",
+    shell:
+        "python scripts/performance/bootstrap_ci.py {input} --output {output}"
+
+
+rule stratify_performance:
+    resources:
+        mem_mb=32 * 1024,
+    input:
+        predictions="{experiment_dir}/test_predictions_age_split.parquet",
+        metadata="data/diabetes/metadata_ehr_golds.parquet",
+    output:
+        expand(
+            "{{experiment_dir}}/age_predictions/test_predictions_age{label}.parquet",
+            label=[
+                "0-30",
+                "30-40",
+                "40-50",
+                "50-60",
+                "60-70",
+                "70-80",
+                "80-90",
+                "90-100",
+            ],
+        ),
+    params:
+        output_dir=lambda w, output: path.dirname(output[0]),
+    shell:
+        "python scripts/performance/age_stratify_predictions.py --predictions {input.predictions} --metadata {input.metadata} --output-dir {params.output_dir}"
+
+
+########### GENETICS ###########
+CHROMOSOMES = [str(c) for c in range(1, 23)] + ["X"]
+ORAL_COHORT_DIR = "data/raw/data_00033/chb_oral_freeze_20230707/02.Imputed_unphased/"
+MODEL_SIZES = ["nano", "micro", "mini", "small", "medium", "large", "extra_large"]
+
+
+wildcard_constraints:
+    chr="[0-9X]+",
+
+
+rule all_genetic_performance:
+    input:
+        "results/performance/genetics_performance_comparison.csv",
+
+
+rule genetic_model_confidence_interval:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        "outputs/baseline/genetics/test_predictions.parquet",
+        "outputs/genetics/pretrain_init-no_pool/test_predictions.parquet",
+        "outputs/genetics/random_init-no_pool/test_predictions.parquet",
+        "outputs/genetics/pretrain_init-pooled/test_predictions.parquet",
+        "outputs/genetics/random_init-pooled/test_predictions.parquet",
+        "outputs/embedding/combined_continuous-ehr-continuous-pretrain-100-none-no_pool/test_predictions.parquet",
+    output:
+        "results/performance/genetics_performance_comparison.csv",
+    shell:
+        "python scripts/performance/bootstrap_ci.py {input} --output {output}"
+
+
+rule finetune_genetics_model:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=500 * 1024,
+        runtime=60 * 24,
+    input:
+        dataset_dir="data/diabetes/combined_continuous-ehr",
+        test_embeddings="outputs/pretrain/combined_continuous-continuous-large/embeddings/test_embeddings.pt",
+        pretrained_model="outputs/embedding/combined_continuous-ehr-continuous-pretrain-100-none-{pooled}/checkpoints/final",
+        config="configs/embedding.json",
+        genetics="data/genetics/combined_scores.csv",
+    output:
+        "outputs/genetics/{init}_init-{pooled}/test_predictions.parquet",
+    params:
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+        batch_size=256,
+        pretrain_args=lambda w, input, output: (
+            f"--pretrained-dir {input.pretrained_model}"
+            if w.init == "pretrain"
+            else ""
+        ),
+        experiment_name=lambda w, input, output: Path(output[0]).parent.name,
+        embedding_dir=lambda w, output, input: Path(input.test_embeddings).parent,
+        pooled=lambda w: "--pooled" if w.pooled == "pooled" else "",
+        patience=250,
+        checkpoint_dir="final",
+    shell:
+        "python scripts/diabetes/run_embedding_classifier.py --config {input.config} --patience {params.patience} --embeddings {params.embedding_dir} --batch-size {params.batch_size} --dataset-dir {input.dataset_dir} --trajectory-length {params.trajectory_length} --genetics {input.genetics} --use-embeddings {params.pretrain_args} --experiment-name {params.experiment_name} {params.pooled} --save-dir outputs/genetics"
+
+
+rule combine_scores:
+    input:
+        expand(
+            "data/genetics/{score}/scores",
+            score=["t1dgrs2-luckett25", "t2dp-smith24-eur"],
+        ),
+    output:
+        "data/genetics/combined_scores.csv",
+
+
+rule generate_score:
+    container:
+        "prsedm.sif"
+    input:
+        "data/genetics/{score}/unphased_common_variants_oral_combined.vcf.gz",
+    output:
+        expand(
+            "data/genetics/{score}/scores.csv",
+            score=["t1dgrs2-luckett25", "t2dp-smith24-eur"],
+        ),
+    shell:
+        "prsedm --vcf {input} --col GT --scores {score} --build hg38 --output {output}"
+
+
+rule combine_vcf:
+    container:
+        "bcftools.latest.sif"
+    threads: 1
+    resources:
+        mem_mb=50 * 1024,
+    input:
+        expand(
+            "data/genetics/{{score}}/unphased_common_variants_oral_chr{chr}.vcf.bgz",
+            chr=CHROMOSOMES,
+        ),
+    output:
+        vcf="data/genetics/{score}/unphased_common_variants_oral_combined.vcf.gz",
+        index="data/genetics/{score}/unphased_common_variants_oral_combined.vcf.gz.tbi",
+    shell:
+        "bcftools concat {input} -Oz -o {output.vcf} && bcftools index -t {output.vcf}"
+
+
+rule export_vcf:
+    input:
+        bgen=path.join(ORAL_COHORT_DIR, "unphased_common_variants_oral_chr{chr}.bgen"),
+        sample=path.join(
+            ORAL_COHORT_DIR, "unphased_common_variants_oral_chr{chr}.sample"
+        ),
+    output:
+        vcf="data/genetics3/{score}/unphased_common_variants_oral_chr{chr}.vcf.bgz",
+    threads: 1
+    resources:
+        mem_mb=100 * 1024,
+        runtime=120,
+    container:
+        "prsedm.latest.sif"
+    params:
+        index=lambda w: f"data/index/unphased_common_variants_oral_chr{w.chr}.bgen.idx2",
+    shell:
+        """
+        python scripts/genetics/extract_scoring_vcf.py \
+            --bgen {input.bgen} \
+            --sample {input.sample} \
+            --index {params.index} \
+            --score {wildcards.score} \
+            --output {output.vcf} \
+        """
+
+
+rule genetic_patient_mapping:
+    input:
+        genetic_cohort="data/raw/data_00033/oral2023_to_bth_mapping.tsv",
+        genetic_exclude="data/raw/data_00033/oral_exclusion_20240604",
+        cpr="data/registries/cpr.parquet",
+    output:
+        "data/mappings/oral_cohort_mapping.tsv",
+    shell:
+        "python scripts/data/fetch/oral_cohort_mapping --genetic-cohort {input.genetic_cohort} --genetic-exclusion {input.genetic_exclude} --cpr {input.cpr} --output {output}"
+
+
+########## Visualization ##########
+ICD_DATASETS = [Path(f).stem for f in glob.glob("data/icd_cohorts/*.txt")]
+
+
+rule all_icd_embeddings:
+    input:
+        expand(
+            "data/icd_cohorts/{data}/{cohort}_embeddings.pt",
+            cohort=ICD_DATASETS,
+            data=["lab", "combined"],
+        ),
+
+
+rule extract_embeddings_icd:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=100 * 1024,
+        runtime=180,
+    input:
+        dataset_dir="data/icd_cohorts/{data_type}/{cohort}_dataset",
+        pretrained_dir="outputs/pretrain/{data_type}_continuous-continuous-large/checkpoints/final",
+    params:
+        batch_size=lambda w: determine_batch_size("large"),
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+    output:
+        "data/icd_cohorts/{data_type}/{cohort}_embeddings.pt",
+    shell:
+        "python scripts/modelling/extract_embedding_icd.py --pretrained-dir {input.pretrained_dir} --dataset-dir {input.dataset_dir} --batch-size {params.batch_size} --trajectory-length {params.trajectory_length} --output {output}"
+
+
+rule create_icd_dataset:
+    threads: 4
+    resources:
+        mem_mb=300 * 1024,
+    input:
+        lab="data/datasets/lab_continuous.parquet",
+        prescription="data/datasets/prescription.parquet",
+        diagnosis="data/datasets/diagnosis.parquet",
+        metadata="data/icd_cohorts/{cohort}_metadata.parquet",
+        pretrain_dir="data/pretrain/{data_type}_continuous",
+    output:
+        directory("data/icd_cohorts/{data_type}/{cohort}_dataset"),
+    params:
+        data_arg=lambda w, input: (
+            f"--lab-parquet {input.lab} --prescription-parquet {input.prescription} --diagnosis-parquet {input.diagnosis}"
+            if w.data_type == "combined"
+            else f"--lab-parquet {input.lab}"
+        ),
+    shell:
+        "python scripts/diabetes/prepare_finetune_data.py {params.data_arg}  --metadata-parquet {input.metadata} --output {output} --tokenizer-dir {input.pretrain_dir}/tokenizer"
+
+
+rule create_icd10_cohort:
+    resources:
+        mem_mb=50 * 1024,
+    threads: 4
+    input:
+        icd_file="data/icd_cohorts/{cohort}.txt",
+        cpr="data/registries/cpr.parquet",
+        diag_adm="data/registries/diag_adm_combined.parquet",
+        pretrain_metadata="data/pretrain/patient_cohort.parquet",
+    output:
+        "data/icd_cohorts/{cohort}_metadata.parquet",
+    params:
+        exclude_icd=lambda w: "--exclude-icd" if w.cohort == "control_patients" else "",
+    shell:
+        "python scripts/cohorts/create_icd_cohort.py {input.icd_file} --diag-adms {input.diag_adm} --cpr {input.cpr} --output {output} {params.exclude_icd} --pretrain-metadata {input.pretrain_metadata}"
+
+
+########### Attribution ###########
+
+
+rule all_attributions:
+    input:
+        "outputs/finetune/combined_continuous-ehr-continuous-large-pretrained-100/attributions.parquet",
+        "outputs/finetune/attnlrp/attributions.parquet",
+
+
+rule attribute_model:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=200 * 1024,
+    input:
+        pretrained_dir="outputs/finetune/{experiment}/checkpoints/final/",
+        dataset_dir="data/diabetes/combined_continuous-ehr",
+    output:
+        "outputs/finetune/{experiment}/attributions.parquet",
+    params:
+        batch_size=8,
+        trajectory_length=512,
+        method=lambda w: "--ig" if w.experiment != "attnlrp" else "",
+    shell:
+        "python scripts/modelling/run_attribution.py --pretrained-dir {input.pretrained_dir} --dataset-dir {input.dataset_dir} --trajectory-length {params.trajectory_length} --batch-size {params.batch_size} --output {output} {params.method}"
+
+
+rule finetune_LRP:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=50 * 1024,
+        runtime=1 * 1440,
+    input:
+        config="configs/finetune.json",
+        dataset="data/diabetes/combined_continuous-ehr",
+        model_config="configs/models/large.json",
+        checkpoint_dir="outputs/pretrain/attnlrp/checkpoints/final",
+    output:
+        "outputs/finetune/attnlrp/test_predictions.parquet",
+        directory("outputs/finetune/attnlrp/checkpoints/final"),
+    params:
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+    shell:
+        "python scripts/diabetes/run_diabetes_finetune.py --config {input.config} --dataset-dir {input.dataset} --experiment-name attnlrp --trajectory-length {params.trajectory_length} --batch-size 64 --pretrained-dir {input.checkpoint_dir} --attn-lrp"
+
+
+rule pretrain_LRP:
+    input:
+        config="configs/pretrain.json",
+        model_config="configs/models/large.json",
+        dataset="data/pretrain/combined_continuous",
+    output:
+        directory("outputs/pretrain/attnlrp/checkpoints/final"),
+    threads: 10
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=150 * 1024,
+        runtime=14 * 1440,  #14 days
+    params:
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+    shell:
+        "python scripts/pretrain/run_pretraining.py --dataset-dir {input.dataset} --config {input.config} --model-config {input.model_config} --batch-size 64 --trajectory-length {params.trajectory_length} --value-embedder continuous --experiment-name attnlrp --attn-lrp"
+
+
+######## Baseline models ##########
+
+
+rule all_baseline:
+    input:
+        "results/performance/baseline_performance_comparison.csv",
+
+
+rule baseline_model_confidence_interval:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        expand(
+            "outputs/baseline/{dataset}/test_predictions.parquet",
+            dataset=["age", "bmi", "logistic"],
+        )
+        + [
+            "outputs/embedding/combined_continuous-ehr-continuous-pretrain-100-none-no_pool/test_predictions.parquet",
+        ],
+    output:
+        "results/performance/baseline_performance_comparison.csv",
+    shell:
+        "python scripts/performance/bootstrap_ci.py {input} --output {output} --common-ids "
+
+
+rule run_baseline_models:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        metadata="data/diabetes/metadata_ehr_golds.parquet",
+        bmi="data/clinical_features/bmi_deepseek.parquet",
+        genetics="data/genetics/combined_scores.csv",
+    output:
+        "outputs/baseline/bmi/test_predictions.parquet",
+        "outputs/baseline/age/test_predictions.parquet",
+        "outputs/baseline/logistic/test_predictions.parquet",
+        "outputs/baseline/genetics/test_predictions.parquet",
+    params:
+        output_dir=lambda w, output: Path(output[0]).parents[1].as_posix(),
+    shell:
+        "python scripts/diabetes/baseline_classification.py {input.metadata} {input.bmi} {input.genetics} --output-dir {params.output_dir} "
+
+
+######## C-peptide models #########
+
+
+rule all_cpeptide:
+    input:
+        "results/performance/finetune_cpeptide_performance_comparison.csv",
+
+
+rule finetune_cpeptide_model_confidence_interval:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        expand(
+            "outputs/cpeptide_embeddings/pretrain-{embed_type}-train-none/test_predictions.parquet",
+            embed_type=["random", "embedding"],
+        )
+        + [
+            "outputs/cpeptide_embeddings/pretrain-embedding-no_train-pretrain/test_predictions.parquet"
+        ]
+        + expand(
+            "outputs/cpeptide_embeddings/{pretrain_model}-embedding-train-{pretrain_model}/test_predictions.parquet",
+            pretrain_model=["pretrain", "finetune"],
+        ),
+    output:
+        "results/performance/finetune_cpeptide_performance_comparison.csv",
+    shell:
+        "python scripts/performance/bootstrap_ci.py {input} --output {output}"
+
+
+rule finetune_cpeptide_model:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=500 * 1024,
+        runtime=60 * 24,
+    input:
+        dataset_dir="data/diabetes/combined_continuous-cpeptide",
+        test_embeddings="outputs/cpeptide_embeddings/embeddings/{embeddings}/test_embeddings.pt",
+        config="configs/embedding.json",
+        pretrained_model="outputs/embedding/combined_continuous-ehr-continuous-{embeddings}-100-none-no_pool/checkpoints/final",
+    output:
+        "outputs/cpeptide_embeddings/{embeddings}-{code_type}-{train_type}-{model_init}/test_predictions.parquet",
+    params:
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+        batch_size=256,
+        embedding_args=lambda w: (
+            "--code-usage embed" if w.code_type == "random" else "--use-embeddings"
+        ),
+        train_args=lambda w: "--no-train" if w.train_type == "no_train" else "",
+        experiment_name=lambda w, input, output: Path(output[0]).parent.name,
+        pretrain_args=lambda w, input: (
+            f"--pretrained-dir {input.pretrained_model}"
+            if w.model_init in ["pretrain", "finetune"]
+            else ""
+        ),
+        embedding_dir=lambda w, output, input: Path(input.test_embeddings).parent,
+    shell:
+        "python scripts/diabetes/run_embedding_classifier.py --config {input.config} {params.embedding_args} {params.train_args} {params.pretrain_args} --embeddings {params.embedding_dir} --batch-size {params.batch_size} --dataset-dir {input.dataset_dir} --trajectory-length {params.trajectory_length}  --experiment-name {params.experiment_name} --save-dir outputs/cpeptide_embeddings"
+
+
+rule extract_cpeptide_embeddings_finetune:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=600 * 1024,
+        runtime=180,
+    input:
+        dataset_dir="data/diabetes/combined_continuous-cpeptide",
+        pretrained_dir="outputs/finetune/combined_continuous-ehr-continuous-large-pretrained-100/checkpoints/final",
+    params:
+        batch_size=lambda w: determine_batch_size("large"),
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+        output_dir=lambda w, output, input: Path(output.test_embeddings).parent,
+    output:
+        test_embeddings="outputs/cpeptide_embeddings/embeddings/finetune/test_embeddings.pt",
+    shell:
+        "python scripts/modelling/extract_embedding.py --pretrained-dir {input.pretrained_dir} --dataset-dir {input.dataset_dir} --batch-size {params.batch_size} --trajectory-length {params.trajectory_length} --output-dir {params.output_dir}"
+
+
+rule extract_cpeptide_embeddings_pretrain:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=600 * 1024,
+        runtime=180,
+    input:
+        dataset_dir="data/diabetes/combined_continuous-cpeptide",
+        pretrained_dir="outputs/pretrain/combined_continuous-continuous-large/checkpoints/final",
+    params:
+        batch_size=lambda w: determine_batch_size("large"),
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+        output_dir=lambda w, output, input: Path(output.test_embeddings).parent,
+    output:
+        test_embeddings="outputs/cpeptide_embeddings/embeddings/pretrain/test_embeddings.pt",
+    shell:
+        "python scripts/modelling/extract_embedding.py --pretrained-dir {input.pretrained_dir} --dataset-dir {input.dataset_dir} --batch-size {params.batch_size} --trajectory-length {params.trajectory_length} --output-dir {params.output_dir}"
+
+
+########### Embeddings ############
+
+
+rule all_performances:
+    input:
+        "results/performance/lab_performance_comparison.csv",
+        "results/performance/modality_performance_comparison.csv",
+        "results/performance/finetune_performance_comparison.csv",
+        "results/performance/other_modality_performance_comparison.csv",
+
+
+rule other_models_confidence_interval:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        expand(
+            "outputs/embedding/{data_type}_joint-ehr-continuous-pretrain-100-none-no_pool/test_predictions.parquet",
+            data_type=["diagnosis", "diagnosis_prescription"],
+        ),
+    output:
+        "results/performance/other_modality_performance_comparison.csv",
+    shell:
+        "python scripts/performance/bootstrap_ci.py {input} --output {output}"
+
+
+rule finetune_model_confidence_interval:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        expand(
+            "outputs/embedding/{data_type}_continuous-ehr-continuous-{initialization}-{train_data_frac}-none-{pooled}/test_predictions.parquet",
+            data_type=["lab", "combined"],
+            pooled=["pooled", "no_pool"],
+            initialization=["pretrain", "finetune"],
+            train_data_frac=["100", "75", "50", "25", "10", "5", "1"],
+        )
+        + expand(
+            "outputs/embedding/{data_type}_continuous-ehr-continuous-noembed-{train_data_frac}-embed-{pooled}/test_predictions.parquet",
+            data_type=["lab", "combined"],
+            pooled=["pooled", "no_pool"],
+            train_data_frac=["100", "75", "50", "25", "10", "5", "1"],
+        ),
+    output:
+        "results/performance/finetune_performance_comparison.csv",
+    shell:
+        "python scripts/performance/bootstrap_ci.py {input} --output {output}"
+
+
+rule lab_model_confidence_interval:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        expand(
+            "outputs/embedding/lab_flag-ehr-code_only-noembed-100-{code_type}-{pooled}/test_predictions.parquet",
+            code_type=["one_hot", "embed"],
+            pooled=["pooled", "no_pool"],
+        )
+        + expand(
+            "outputs/embedding/lab_continuous-ehr-continuous-pretrain-100-none-{pooled}/test_predictions.parquet",
+            pooled=["pooled", "no_pool"],
+        )
+        + expand(
+            "outputs/embedding/lab_flag-ehr-{lab_type}-pretrain-100-none-{pooled}/test_predictions.parquet",
+            lab_type=["code_only", "value_only", "flag"],
+            pooled=["pooled", "no_pool"],
+        )
+        + expand(
+            "outputs/embedding/lab_joint-ehr-code_only-pretrain-100-none-{pooled}/test_predictions.parquet",
+            pooled=["pooled", "no_pool"],
+        ),
+    output:
+        "results/performance/lab_performance_comparison.csv",
+    shell:
+        "python scripts/performance/bootstrap_ci.py {input} --output {output}"
+
+
+rule vertical_model_confidence_interval:
+    resources:
+        runtime=180,
+        mem_mb=50 * 1024,
+    input:
+        expand(
+            "outputs/embedding/{data_type}_continuous-ehr-continuous-pretrain-100-{code_type}-{pooled}/test_predictions.parquet",
+            data_type=["lab", "combined"],
+            code_type=["one_hot", "none"],
+            pooled=["pooled", "no_pool"],
+        )
+        + expand(
+            "outputs/embedding/combined_continuous-ehr-continuous-finetune-100-{code_type}-{pooled}/test_predictions.parquet",
+            code_type=["one_hot", "none"],
+            pooled=["pooled", "no_pool"],
+        ),
+    output:
+        "results/performance/modality_performance_comparison.csv",
+    shell:
+        "python scripts/performance/bootstrap_ci.py {input} --output {output}"
+
+
+rule all_embedding_classifiers:
+    input:
+        no_embedding=expand(
+            "outputs/embedding/lab_flag-ehr-code_only-noembed-100-{code_type}-{pooled}/test_predictions.parquet",
+            code_type=["one_hot", "embed"],
+            pooled=["pooled", "no_pool"],
+        ),
+        continuous=expand(
+            "outputs/embedding/{data_type}_continuous-ehr-continuous-pretrain-100-{code_type}-{pooled}/test_predictions.parquet",
+            data_type=["lab", "combined"],
+            code_type=["one_hot", "none"],
+            pooled=["pooled", "no_pool"],
+        ),
+        lab_flag=expand(
+            "outputs/embedding/lab_flag-ehr-{lab_type}-pretrain-100-none-{pooled}/test_predictions.parquet",
+            lab_type=["code_only", "value_only", "flag"],
+            pooled=["pooled", "no_pool"],
+        ),
+        lab_joint=expand(
+            "outputs/embedding/lab_joint-ehr-code_only-pretrain-100-none-{pooled}/test_predictions.parquet",
+            pooled=["pooled", "no_pool"],
+        ),
+        finetune=expand(
+            "outputs/embedding/{data_type}_continuous-ehr-continuous-finetune-100-{code_type}-{pooled}/test_predictions.parquet",
+            data_type=["lab", "combined"],
+            code_type=["one_hot", "none"],
+            pooled=["pooled", "no_pool"],
+        ),
+
+
+rule run_pretrained_embedding_classifier:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=450 * 1024,
+        runtime=60 * 24,
+    input:
+        config="configs/embedding.json",
+        test_embeddings="outputs/pretrain/{data_type}-{lab_embed}-large/embeddings/test_embeddings.pt",
+        dataset_dir="data/diabetes/{data_type}-{label}",
+    output:
+        "outputs/embedding/{data_type}-{label}-{lab_embed}-pretrain-{train_data_frac}-{code_type}-{pooled}/test_predictions.parquet",
+    params:
+        batch_size=256,
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+        embedding_dir=lambda w, input: Path(input.test_embeddings).parent.as_posix(),
+        pooled=lambda w: "--pooled" if w.pooled == "pooled" else "",
+        code_usage=lambda w: (
+            f"--code-usage {w.code_type}" if w.code_type != "none" else ""
+        ),
+        experiment_name=lambda w, output: Path(output[0]).parent.name,
+        train_data_frac=lambda w: int(w.train_data_frac) / 100,
+    shell:
+        "python scripts/diabetes/run_embedding_classifier.py --config {input.config} --use-embeddings {params.pooled} {params.code_usage} --embeddings {params.embedding_dir} --batch-size {params.batch_size} --dataset-dir {input.dataset_dir} --trajectory-length {params.trajectory_length} --train-data-frac {params.train_data_frac} --experiment-name {params.experiment_name}"
+
+
+rule run_finetuned_embedding_classifier:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=500 * 1024,
+        runtime=60 * 24,
+    input:
+        config="configs/embedding.json",
+        test_embeddings="outputs/finetune/{data_type}-{label}-{lab_embed}-large-pretrained-100/embeddings/test_embeddings.pt",
+        dataset_dir="data/diabetes/{data_type}-{label}",
+    output:
+        "outputs/embedding/{data_type}-{label}-{lab_embed}-finetune-{train_data_frac}-{code_type}-{pooled}/test_predictions.parquet",
+    params:
+        batch_size=256,
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+        embedding_dir=lambda w, input: Path(input.test_embeddings).parent.as_posix(),
+        pooled=lambda w: "--pooled" if w.pooled == "pooled" else "",
+        code_usage=lambda w: (
+            f"--code-usage {w.code_type}" if w.code_type != "none" else ""
+        ),
+        experiment_name=lambda w, output: Path(output[0]).parent.name,
+        train_data_frac=lambda w: int(w.train_data_frac) / 100,
+    shell:
+        "python scripts/diabetes/run_embedding_classifier.py --config {input.config} {params.pooled} {params.code_usage} --embeddings {params.embedding_dir} --use-embeddings --batch-size {params.batch_size} --dataset-dir {input.dataset_dir} --trajectory-length {params.trajectory_length} --train-data-frac {params.train_data_frac} --experiment-name {params.experiment_name}"
+
+
+rule run_no_embedding_classifier:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=400 * 1024,
+        runtime=60 * 24,
+    input:
+        config="configs/embedding.json",
+        dataset_dir="data/diabetes/{data_type}-{label}",
+        test_embeddings="outputs/pretrain/{data_type}-{lab_embed}-large/embeddings/test_embeddings.pt",
+    output:
+        "outputs/embedding/{data_type}-{label}-{lab_embed}-noembed-{train_data_frac}-{code_type}-{pooled}/test_predictions.parquet",
+    params:
+        batch_size=256,
+        embedding_dir=lambda w, input: Path(input.test_embeddings).parent.as_posix(),
+        trajectory_length=lambda w: determine_trajectory_length("large"),
+        pooled=lambda w: "--pooled" if w.pooled == "pooled" else "",
+        code_usage=lambda w: (
+            f"--code-usage {w.code_type}" if w.code_type != "none" else ""
+        ),
+        experiment_name=lambda w, output: Path(output[0]).parent.name,
+        train_data_frac=lambda w: int(w.train_data_frac) / 100,
+    shell:
+        "python scripts/diabetes/run_embedding_classifier.py --config {input.config} {params.pooled} {params.code_usage} --embeddings {params.embedding_dir} --batch-size {params.batch_size} --dataset-dir {input.dataset_dir} --trajectory-length {params.trajectory_length} --train-data-frac {params.train_data_frac} --experiment-name {params.experiment_name}"
+
+
+rule extract_embeddings_all:
+    input:
+        expand(
+            "outputs/pretrain/{data}-continuous-large/embeddings/test_embeddings.pt",
+            data=["combined_continuous", "lab_continuous"],
+        ),
+        expand(
+            "outputs/pretrain/lab_flag-{embed}-large/embeddings/test_embeddings.pt",
+            embed=["code_only", "value_only", "flag"],
+        ),
+        expand(
+            "outputs/pretrain/lab_joint-code_only-large/embeddings/test_embeddings.pt",
+        ),
+        expand(
+            "outputs/finetune/combined_continuous-ehr-continuous-large-{initialize}-{train_data_frac}/embeddings/test_embeddings.pt",
+            train_data_frac=["100", "75", "50", "25", "10", "5", "1"],
+            initialize=["pretrained", "random"],
+        ),
+
+
+rule extract_embeddings_pretrain:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=600 * 1024,
+        runtime=180,
+    input:
+        dataset_dir="data/diabetes/{data}-ehr",
+        pretrained_dir="outputs/pretrain/{data}-{lab_embed}-{model_size}/checkpoints/final",
+    params:
+        batch_size=lambda w: determine_batch_size(w.model_size),
+        trajectory_length=lambda w: determine_trajectory_length(w.model_size),
+        output_dir=lambda w, output, input: Path(output.test_embeddings).parent,
+    output:
+        test_embeddings="outputs/pretrain/{data}-{lab_embed}-{model_size}/embeddings/test_embeddings.pt",
+    shell:
+        "python scripts/modelling/extract_embedding.py --pretrained-dir {input.pretrained_dir} --dataset-dir {input.dataset_dir} --batch-size {params.batch_size} --trajectory-length {params.trajectory_length} --output-dir {params.output_dir}"
+
+
+rule extract_embeddings_finetune:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=600 * 1024,
+        runtime=180,
+    input:
+        dataset_dir="data/diabetes/{data}-ehr",
+        pretrained_dir="outputs/finetune/{data}-ehr-{lab_embed}-{model_size}-pretrained-{finetune_fraction}/checkpoints/best",
+    params:
+        batch_size=lambda w: determine_batch_size(w.model_size),
+        trajectory_length=lambda w: determine_trajectory_length(w.model_size),
+        output_dir=lambda w, output, input: Path(output.test_embeddings).parent,
+    output:
+        test_embeddings="outputs/finetune/{data}-ehr-{lab_embed}-{model_size}-pretrained-{finetune_fraction}/embeddings/test_embeddings.pt",
+    shell:
+        "python scripts/modelling/extract_embedding.py --pretrained-dir {input.pretrained_dir} --dataset-dir {input.dataset_dir} --batch-size {params.batch_size} --trajectory-length {params.trajectory_length} --output-dir {params.output_dir}"
+
+
+########### Finetune ##############
+
+
+rule finetune_all:
+    input:
+        datasize=expand(
+            "outputs/finetune/combined_continuous-ehr-continuous-large-{train_data_frac}/test_predictions.parquet",
+            train_data_frac=["100", "75", "50", "25", "10", "5", "1"],
+        ),
+
+
+rule finetune_diabetes:
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=30 * 1024,
+        runtime=1 * 1440,
+    input:
+        config="configs/finetune.json",
+        dataset="data/diabetes/{data}-{label}",
+        model_config="configs/models/{model_size}.json",
+        checkpoint_dir="outputs/pretrain/{data}-{embed}-{model_size}/checkpoints/final",
+    output:
+        "outputs/finetune/{data}-{label}-{embed}-{model_size}-{init, random|pretrained}-{train_data_frac}/test_predictions.parquet",
+        directory(
+            "outputs/finetune/{data}-{label}-{embed}-{model_size}-{init, random|pretrained}-{train_data_frac}/checkpoints/best"
+        ),
+    params:
+        batch_size=lambda w: determine_batch_size(w.model_size),
+        trajectory_length=lambda w: determine_trajectory_length(w.model_size),
+        experiment_name=lambda w: f"{w.data}-{w.label}-{w.embed}-{w.model_size}-{w.init}-{w.train_data_frac}",
+        model_args=lambda w, input: (
+            f"--model-config {input.model_config} {lab_encoder_type(w.embed)} "
+            if w.init == "random"
+            else f"--pretrained-dir {input.checkpoint_dir}"
+        ),
+        train_data_frac=lambda w: int(w.train_data_frac) / 100,
+    shell:
+        "python scripts/diabetes/run_diabetes_finetune.py --config {input.config} {params.model_args} --dataset-dir {input.dataset} --experiment-name {params.experiment_name} --trajectory-length {params.trajectory_length} --batch-size {params.batch_size} --train-data-frac {params.train_data_frac}"
+
+
+rule prepare_finetune_dataset:
+    threads: 4
+    resources:
+        mem_mb=300 * 1024,
+    input:
+        lab="data/datasets/lab_{lab_type}.parquet",
+        prescription="data/datasets/prescription.parquet",
+        diagnosis="data/datasets/diagnosis.parquet",
+        metadata="data/diabetes/metadata_{label}_golds.parquet",
+        pretrain_dir="data/pretrain/{data}_{lab_type}",
+    output:
+        directory("data/diabetes/{data}_{lab_type}-{label}"),
+    params:
+        data_arg=lambda w, input: (
+            f"--lab-parquet {input.lab} --prescription-parquet {input.prescription} --diagnosis-parquet {input.diagnosis} "
+            if w.data == "combined"
+            else (
+                f"--lab-parquet {input.lab}"
+                if w.data == "lab"
+                else (
+                    f"--prescription-parquet {input.prescription} --diagnosis-parquet {input.diagnosis} "
+                    if w.data == "diagnosis_prescription"
+                    else f"--diagnosis-parquet {input.diagnosis} "
+                )
+            )
+        ),
+    shell:
+        "python scripts/diabetes/prepare_finetune_data.py {params.data_arg} --metadata-parquet {input.metadata} --output {output} --tokenizer-dir {input.pretrain_dir}/tokenizer"
+
+
+rule finetune_patient_cohort:
+    input:
+        diabetes_registry="data/diabetes/diabetes_registry.parquet",
+    output:
+        cpeptide_golds="data/diabetes/metadata_cpeptide_golds.parquet",
+        ehr_golds="data/diabetes/metadata_ehr_golds.parquet",
+        output="data/diabetes/pretrain_exclusion.parquet",
+    params:
+        age=18,
+        prospective_test_year=2021,
+    shell:
+        "python scripts/diabetes/generate_diabetes_metadata.py {input.diabetes_registry} --age {params.age} --prospective-test-year {params.prospective_test_year} --output-dir data/diabetes"
+
+
+rule create_diabetes_registry:
+    threads: 4
+    resources:
+        mem_mb=400 * 1024,
+    input:
+        lsr="data/registries/lsr.parquet",
+        diag_adm="data/registries/diag_adm_combined.parquet",
+        lab="data/registries/lab.parquet",
+        cpr="data/registries/cpr.parquet",
+    output:
+        "data/diabetes/diabetes_registry.parquet",
+    shell:
+        "python scripts/diabetes/create_diabetes_registry.py --diag-adms {input.diag_adm} --lsr {input.lsr} --cpr {input.cpr} --lab {input.lab} --output {output}"
+
+
+######### PRETRAINING #########
+
+
+def determine_batch_size(model_size):
+    if model_size == "large":
+        return 192
+    if model_size == "extra_large":
+        return 96
+    return 256
+
+
+def determine_trajectory_length(model_size):
+    if model_size == "medium":
+        return 256
+    if model_size == "large":
+        return 512
+    if model_size == "extra_large":
+        return 768
+    return 128
+
+
+def lab_encoder_type(embed: str):
+    if "continuous" in embed:
+        return "--code-embedder embed --value-embedder continuous"
+    if "flag" in embed:
+        return "--code-embedder embed --value-embedder flag"
+    if "code_only" in embed:
+        return "--code-embedder embed --value-embedder none"
+    if "value_only" in embed:
+        return "--code-embedder none --value-embedder flag"
+
+
+rule pretrain_all:
+    input:
+        expand(
+            "outputs/pretrain/{data}-continuous-{model}/checkpoints/final",
+            data=["combined_continuous", "lab_continuous"],
+            model=MODEL_SIZES,
+        ),
+        expand(
+            "outputs/pretrain/lab_flag-{embed}-{model}/checkpoints/final",
+            embed=["code_only", "value_only", "flag"],
+            model=MODEL_SIZES,
+        ),
+        expand(
+            "outputs/pretrain/lab_joint-code_only-{model}/checkpoints/final",
+            model=MODEL_SIZES,
+        ),
+
+
+rule pretrain_model:
+    input:
+        config="configs/pretrain.json",
+        model_config="configs/models/{model}.json",
+        dataset="data/pretrain/{data}",
+    output:
+        directory("outputs/pretrain/{data}-{embed}-{model}/checkpoints/final"),
+    threads: 10
+    resources:
+        gpu=1,
+        tasks=0,
+        mem_mb=150 * 1024,
+        runtime=14 * 1440,  #14 days
+    params:
+        batch_size=lambda w: determine_batch_size(w.model),
+        trajectory_length=lambda w: determine_trajectory_length(w.model),
+        lab_encoder_args=lambda w: lab_encoder_type(w.embed),
+    shell:
+        "python scripts/pretrain/run_pretraining.py --dataset-dir {input.dataset} --config {input.config} --model-config {input.model_config} --batch-size {params.batch_size} --trajectory-length {params.trajectory_length} {params.lab_encoder_args} --experiment-name {wildcards.data}-{wildcards.embed}-{wildcards.model}"
+
+
+rule prepare_pretrain_data:
+    threads: 4
+    resources:
+        mem_mb=600 * 1024,
+        runtime=180,
+    input:
+        diagnosis="data/datasets/diagnosis.parquet",
+        prescription="data/datasets/prescription.parquet",
+        lab="data/datasets/lab_{scheme}.parquet",
+        metadata="data/pretrain/patient_cohort.parquet",
+    output:
+        directory("data/pretrain/{data}_{scheme, flag|continuous|joint}"),
+    params:
+        combine_lab_token=lambda w: (
+            "--combine-lab-token" if w.scheme == "joint" else ""
+        ),
+        data_arg=lambda w, input: (
+            f"--lab-parquet {input.lab} --prescription-parquet {input.prescription} --diagnosis-parquet {input.diagnosis} "
+            if w.data == "combined"
+            else (
+                f"--lab-parquet {input.lab}"
+                if w.data == "lab"
+                else (
+                    f"--prescription-parquet {input.prescription} --diagnosis-parquet {input.diagnosis} "
+                    if w.data == "diagnosis_prescription"
+                    else f"--diagnosis-parquet {input.diagnosis} "
+                )
+            )
+        ),
+    shell:
+        "python scripts/pretrain/prepare_pretrain_data.py {params.data_arg} {params.combine_lab_token} --metadata-parquet {input.metadata} --output {output}"
+
+
+rule preprocess_registries:
+    threads: 4
+    resources:
+        mem_mb=50 * 1024,
+    input:
+        registry=lambda wildcards: f"data/registries/{'diag_adm_combined' if wildcards.registry== 'diagnosis' else 'lsr'}.parquet",
+        cpr="data/registries/cpr.parquet",
+        metadata="data/pretrain/patient_cohort.parquet",
+    output:
+        "data/datasets/{registry, diagnosis|prescription}.parquet",
+    params:
+        min_date="01-01-2014",
+        max_date="01-01-2024",
+    shell:
+        "python scripts/modelling/preprocess_registries.py {input.registry} --output {output} --cpr {input.cpr} --patient-metadata {input.metadata} --min-date {params.min_date} --max-date {params.max_date} --registry-type {wildcards.registry} "
+
+
+rule preprocess_lab_registries:
+    threads: 4
+    resources:
+        mem_mb=400 * 1024,
+    input:
+        registry="data/registries/lab.parquet",
+        cpr="data/registries/cpr.parquet",
+        metadata="data/pretrain/patient_cohort.parquet",
+    output:
+        "data/datasets/lab_{scheme}.parquet",
+    params:
+        min_date="01-01-2014",
+        max_date="01-01-2024",
+        lab_preprocess_strategy=lambda w: (
+            "--lab-preprocess-strategy flag" if w.scheme != "continuous" else ""
+        ),
+    shell:
+        "python scripts/modelling/preprocess_registries.py {input.registry} --output {output} --cpr {input.cpr} --patient-metadata {input.metadata} --min-date {params.min_date} --max-date {params.max_date} --registry-type lab {params.lab_preprocess_strategy}"
+
+
+rule define_pretrain_cohort:
+    threads: 4
+    resources:
+        mem_mb=10 * 1024,
+    input:
+        cpr="data/registries/cpr.parquet",
+        exclusion="data/diabetes/pretrain_exclusion.parquet",
+    output:
+        "data/pretrain/patient_cohort.parquet",
+    shell:
+        "python scripts/pretrain/define_cohort.py {input.cpr} --output {output} --exclusion-file {input.exclusion} "
+
+
+######### CLEAN DATA ##########
+rule fetch_lsr:
+    threads: 8
+    resources:
+        mem_mb=200 * 1024,
+    input:
+        epikur="data/raw/registries/LSR/2025-01-28/epikur.asc",
+        information="data/raw/registries/LSR/2025-01-28/laegemiddeloplysninger.asc",
+        cpr="data/registries/cpr.parquet",
+    output:
+        "data/registries/lsr.parquet",
+    shell:
+        "python scripts/data/fetch/lsr.py --epikur {input.epikur} --information {input.information} --cpr {input.cpr} --output {output}"
+
+
+rule combine_lpr:
+    threads: 4
+    resources:
+        mem_mb=75 * 1024,
+    input:
+        lpr2="data/raw/diag_adm_lpr2.parquet",
+        lpr3="data/raw/diag_adm_lpr3.parquet",
+    output:
+        "data/registries/diag_adm_combined.parquet",
+    shell:
+        "python scripts/data/combine/lpr.py --lpr2 {input.lpr2} --lpr3 {input.lpr3} --output {output}"
+
+
+rule fetch_lpr2:
+    threads: 4
+    resources:
+        mem_mb=75 * 1024,
+    input:
+        diag="data/raw/registries/LPR/merged/v2025-01-28/t_diag.2025-01-28.tsv",
+        adm="data/raw/registries/LPR/merged/v2025-01-28/t_adm.2025-01-28.tsv",
+        cpr="data/registries/cpr.parquet",
+    output:
+        "data/raw/diag_adm_lpr2.parquet",
+    shell:
+        "python scripts/data/fetch/lpr2.py --diag {input.diag} --adm {input.adm} --cpr {input.cpr} --output {output}"
+
+
+rule fetch_lpr3:
+    threads: 4
+    resources:
+        mem_mb=100 * 1024,
+    input:
+        contact="data/raw/registries/LPR3_F/2025-01-28/kontakter.asc",
+        diag="data/raw/registries/LPR3_F/2025-01-28/diagnoser.asc",
+        cpr="data/registries/cpr.parquet",
+    output:
+        "data/raw/diag_adm_lpr3.parquet",
+    shell:
+        "python scripts/data/fetch/lpr3.py --diag {input.diag} --contact {input.contact} --cpr {input.cpr}  --output {output}"
+
+
+rule fetch_lab:
+    threads: 4
+    resources:
+        mem_mb=600 * 1024,
+    input:
+        lab="data/raw/registries/LAB/2025-01-28/lab_forsker.asc",
+        labterm="data/raw/registries/LAB/documentation_from_labterm/2024_09_30/2024_09_30_NPU_term_documentation.csv",
+        cpr="data/registries/cpr.parquet",
+    output:
+        "data/registries/lab.parquet",
+    shell:
+        "python scripts/data/fetch/lab.py --lab {input.lab} --labterm {input.labterm} --cpr {input.cpr} --output {output}"
+
+
+rule fetch_cpr:
+    threads: 4
+    resources:
+        mem_mb=10 * 1024,
+    input:
+        cpr="data/raw/registries/CPR/2025-01-28/t_person.asc",
+    output:
+        "data/registries/cpr.parquet",
+    shell:
+        "python scripts/data/fetch/cpr.py --cpr {input.cpr} --output {output}"

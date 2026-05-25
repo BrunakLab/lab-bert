@@ -1,0 +1,8 @@
+{
+	"minimum_diagnosis_age": 30,
+	"prescription_min_date": "01-01-1995",
+	"diagnosis_min_date": "01-01-1995",
+	"lab_min_date": "01-01-2014",
+	"max_date": "30-09-2024",
+	"validation_percent": 0.2
+}

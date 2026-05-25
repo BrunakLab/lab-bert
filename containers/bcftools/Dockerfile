@@ -1,0 +1,1 @@
+FROM staphb/bcftools:latest

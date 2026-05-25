@@ -1,0 +1,6 @@
+{
+  "patience": 50,
+  "save_dir": "outputs/finetune",
+  "learning_rate": 0.00001,
+  "warmup_steps": 5000
+}
